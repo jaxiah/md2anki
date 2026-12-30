@@ -4,33 +4,14 @@ import argparse
 import hashlib
 import json
 from collections import Counter, defaultdict
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import requests
 from markdown_it import MarkdownIt
 
-from .html_renderer import HtmlRenderer, HtmlRenderError, RE_WIKI_IMAGE
+from .html_renderer import HtmlRenderer, HtmlRenderError, RE_WIKI_IMAGE, html_images
 from .markdown_processor import MarkdownProcessor
-
-
-class _Images(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.sources = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "img":
-            source = dict(attrs).get("src")
-            if source:
-                self.sources.append(source)
-
-
-def html_images(text: str) -> list[str]:
-    parser = _Images()
-    parser.feed(text)
-    return list(dict.fromkeys(parser.sources))
 
 
 def markdown_images(text: str) -> list[str]:

@@ -1,3 +1,5 @@
+import base64
+import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,6 +59,21 @@ def _new_client(tmp_path: Path, apply_changes: bool = False) -> AnkiClient:
     )
     client.apply_changes = apply_changes
     return client
+
+
+def _media_api(action, media, **params):
+    if action == "storeMediaFile":
+        name = params["filename"]
+        media[name] = (
+            params["data"] if "data" in params
+            else base64.b64encode(Path(params["path"]).read_bytes()).decode("ascii")
+        )
+        return True, name
+    if action == "getMediaFilesNames":
+        return True, sorted(name for name in media if fnmatch.fnmatchcase(name, params["pattern"]))
+    if action == "retrieveMediaFile":
+        return True, media.get(params["filename"], False)
+    raise AssertionError(f"unexpected action: {action}")
 
 
 def test_validate_model_contracts_accepts_exact_builtin_fields(tmp_path: Path):
@@ -164,15 +181,16 @@ def test_sync_add_creates_note_and_state(tmp_path: Path):
     client.apply_changes = True
     calls: list[str] = []
     add_payload = {}
+    stored = {}
 
     def _invoke(action, **params):
         calls.append(action)
-        if action in {"createDeck", "storeMediaFile"}:
+        if action == "createDeck":
             return True, None
         if action == "addNote":
             add_payload.update(params["note"])
             return True, 321
-        raise AssertionError(f"unexpected action: {action}")
+        return _media_api(action, stored, **params)
 
     client.invoke = _invoke
     note = FakeRendered(parsed=FakeParsed(), media_files=[FakeMedia(filename="a.png", source_ref="a.png")])
@@ -184,7 +202,7 @@ def test_sync_add_creates_note_and_state(tmp_path: Path):
     assert result.bindings_to_writeback[0]["anki_note_id"] == "321"
     assert "321" in client.state["items"]
     assert (tmp_path / "sync_state.json").exists()
-    assert calls == ["createDeck", "storeMediaFile", "addNote"]
+    assert calls == ["createDeck", "storeMediaFile", "getMediaFilesNames", "retrieveMediaFile", "addNote"]
     assert add_payload["modelName"] == "Basic"
     assert add_payload["fields"] == {"Front": "<p>F</p>", "Back": "<p>B</p>"}
 
@@ -201,6 +219,9 @@ def test_sync_uses_unchanged_media_name_returned_by_older_anki(tmp_path: Path):
             return True, params["filename"]
         if action == "getMediaFilesNames":
             return True, [media_name]
+        if action == "retrieveMediaFile":
+            assert params["filename"] == media_name
+            return True, "ZGF0YQ=="
         if action == "addNote":
             add_payload.update(params["note"])
             return True, 322
@@ -234,9 +255,11 @@ def test_store_media_uses_directory_case(
             assert ("path" in params) == use_path
             return True, returned_name
         if action == "getMediaFilesNames":
-            import fnmatch
             assert fnmatch.fnmatchcase(stored_name, params["pattern"])
             return True, [stored_name]
+        if action == "retrieveMediaFile":
+            assert params["filename"] == stored_name
+            return True, "ZGF0YQ=="
         raise AssertionError(action)
 
     client.invoke = _invoke
@@ -251,7 +274,7 @@ def test_store_media_uses_directory_case(
     assert ok and error is None
     assert actual == stored_name
     assert status == ("uploaded(path)" if use_path else "uploaded(data)")
-    assert calls == ["storeMediaFile", "getMediaFilesNames"]
+    assert calls == ["storeMediaFile", "getMediaFilesNames", "retrieveMediaFile"]
 
 
 def test_media_case_lookup_prefers_an_exact_directory_name(tmp_path: Path):
@@ -497,14 +520,15 @@ def test_sync_delete_missing_id_reports_failure(tmp_path: Path):
 def test_sync_media_upload_is_deduplicated_across_notes(tmp_path: Path):
     client = _new_client(tmp_path, apply_changes=True)
     calls: list[str] = []
+    stored = {}
 
     def _invoke(action, **params):
         calls.append(action)
-        if action in {"createDeck", "storeMediaFile"}:
+        if action == "createDeck":
             return True, None
         if action == "addNote":
             return True, 1000 + len([x for x in calls if x == "addNote"])
-        raise AssertionError(f"unexpected action: {action}")
+        return _media_api(action, stored, **params)
 
     client.invoke = _invoke
 
@@ -575,14 +599,15 @@ def test_invoke_retries_on_timeout(monkeypatch, tmp_path: Path):
 def test_prewarm_then_sync_skips_store_media(tmp_path: Path):
     client = _new_client(tmp_path, apply_changes=True)
     calls: list[str] = []
+    stored = {}
 
     def _invoke(action, **params):
         calls.append(action)
-        if action in {"createDeck", "storeMediaFile"}:
+        if action == "createDeck":
             return True, None
         if action == "addNote":
             return True, 888
-        raise AssertionError(f"unexpected action: {action}")
+        return _media_api(action, stored, **params)
 
     client.invoke = _invoke
 
@@ -601,34 +626,36 @@ def test_prewarm_then_sync_skips_store_media(tmp_path: Path):
 def test_media_upload_prefers_path_when_available(tmp_path: Path):
     client = _new_client(tmp_path, apply_changes=True)
     captured_params = {}
+    stored = {}
 
     def _invoke(action, **params):
         if action == "storeMediaFile":
             captured_params.update(params)
-            return True, None
-        return True, None
+        return _media_api(action, stored, **params)
 
     client.invoke = _invoke
 
-    media = FakeMedia(filename="big.gif", source_ref="big.gif", base64_data="AAAA", abs_path="D:/x/big.gif")
+    path = tmp_path / "big.gif"
+    path.write_bytes(b"\0\0\0")
+    media = FakeMedia(filename=path.name, source_ref=path.name, base64_data="AAAA", abs_path=str(path))
     result = client.prewarm_media([FakeRendered(parsed=FakeParsed(), media_files=[media])])
 
     assert result.uploaded == 1
-    assert captured_params.get("path") == "D:/x/big.gif"
+    assert captured_params.get("path") == str(path)
     assert "data" not in captured_params
 
 
 def test_media_upload_falls_back_to_data_when_path_fails(tmp_path: Path):
     client = _new_client(tmp_path, apply_changes=True)
     store_calls: list[dict] = []
+    stored = {}
 
     def _invoke(action, **params):
         if action == "storeMediaFile":
             store_calls.append(params)
             if "path" in params:
                 return False, "path failed"
-            return True, None
-        return True, None
+        return _media_api(action, stored, **params)
 
     client.invoke = _invoke
 
@@ -641,14 +668,15 @@ def test_media_upload_falls_back_to_data_when_path_fails(tmp_path: Path):
     assert "data" in store_calls[1]
 
 
-def test_media_timeout_then_verify_uploaded_counts_success(tmp_path: Path):
+@pytest.mark.parametrize("stored_bytes_match", [True, False])
+def test_media_timeout_requires_matching_readback(tmp_path: Path, stored_bytes_match: bool):
     client = _new_client(tmp_path, apply_changes=True)
 
     def _invoke(action, **params):
         if action == "storeMediaFile":
             return False, "Read timed out. (read timeout=30.0)"
         if action == "retrieveMediaFile":
-            return True, "R0lGODlh"
+            return True, "AAAA" if stored_bytes_match else "R0lGODlh"
         if action == "getMediaFilesNames":
             return True, ["big.gif"]
         return True, None
@@ -658,26 +686,26 @@ def test_media_timeout_then_verify_uploaded_counts_success(tmp_path: Path):
     media = FakeMedia(filename="big.gif", source_ref="big.gif", base64_data="AAAA", abs_path="D:/x/big.gif")
     result = client.prewarm_media([FakeRendered(parsed=FakeParsed(), media_files=[media])])
 
-    assert result.failed == 0
-    assert result.uploaded == 1
+    assert result.failed == int(not stored_bytes_match)
+    assert result.uploaded == int(stored_bytes_match)
+    if not stored_bytes_match:
+        assert "uploaded bytes do not match source" in result.errors[0]
 
 
 def test_prewarm_progress_reports_upload_mode(tmp_path: Path):
     client = _new_client(tmp_path, apply_changes=True)
     statuses: list[str] = []
-
-    def _invoke(action, **params):
-        if action == "storeMediaFile":
-            return True, None
-        return True, None
+    stored = {}
 
     def _progress(stage, current, total, name, status):
         if stage == "media":
             statuses.append(status)
 
-    client.invoke = _invoke
+    client.invoke = lambda action, **params: _media_api(action, stored, **params)
 
-    media = FakeMedia(filename="ok.png", source_ref="ok.png", base64_data="AAAA", abs_path="D:/x/ok.png")
+    path = tmp_path / "ok.png"
+    path.write_bytes(b"\0\0\0")
+    media = FakeMedia(filename=path.name, source_ref=path.name, base64_data="AAAA", abs_path=str(path))
     result = client.prewarm_media([FakeRendered(parsed=FakeParsed(), media_files=[media])], progress_callback=_progress)
 
     assert result.uploaded == 1
@@ -693,12 +721,10 @@ def test_media_fingerprint_persisted_after_prewarm(tmp_path: Path):
     """After prewarm, uploaded_media is saved to sync_state.json."""
     client = _new_client(tmp_path, apply_changes=True)
 
-    def _invoke(action, **params):
-        return True, None
+    stored = {}
+    client.invoke = lambda action, **params: _media_api(action, stored, **params)
 
-    client.invoke = _invoke
-
-    media = FakeMedia(filename="img.png", source_ref="img.png", base64_data="BASE64CONTENT")
+    media = FakeMedia(filename="img.png", source_ref="img.png")
     client.prewarm_media([FakeRendered(parsed=FakeParsed(), media_files=[media])])
 
     import json as _json
@@ -709,16 +735,17 @@ def test_media_fingerprint_persisted_after_prewarm(tmp_path: Path):
 def test_prewarm_skips_media_already_uploaded_in_previous_run(tmp_path: Path):
     """Second run: media with same fingerprint is skipped (storeMediaFile not called again)."""
     store_count = {"n": 0}
+    stored = {}
 
     def _invoke(action, **params):
         if action == "storeMediaFile":
             store_count["n"] += 1
-        return True, None
+        return _media_api(action, stored, **params)
 
     # First run: upload
     client1 = _new_client(tmp_path, apply_changes=True)
     client1.invoke = _invoke
-    media = FakeMedia(filename="img.png", source_ref="img.png", base64_data="STABLE")
+    media = FakeMedia(filename="img.png", source_ref="img.png")
     client1.prewarm_media([FakeRendered(parsed=FakeParsed(), media_files=[media])])
 
     assert store_count["n"] == 1
@@ -734,14 +761,15 @@ def test_prewarm_skips_media_already_uploaded_in_previous_run(tmp_path: Path):
 def test_media_reuploaded_when_fingerprint_changes(tmp_path: Path):
     """If base64_data changes (file updated), fingerprint changes → re-uploaded."""
     store_count = {"n": 0}
+    stored = {}
 
     def _invoke(action, **params):
         if action == "storeMediaFile":
             store_count["n"] += 1
-        return True, None
+        return _media_api(action, stored, **params)
 
-    media_v1 = FakeMedia(filename="img.png", source_ref="img.png", base64_data="VERSION1")
-    media_v2 = FakeMedia(filename="img.png", source_ref="img.png", base64_data="VERSION2")
+    media_v1 = FakeMedia(filename="img.png", source_ref="img.png", base64_data="djE=")
+    media_v2 = FakeMedia(filename="img.png", source_ref="img.png", base64_data="djI=")
 
     client1 = _new_client(tmp_path, apply_changes=True)
     client1.invoke = _invoke

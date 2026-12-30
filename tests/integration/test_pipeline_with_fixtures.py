@@ -603,6 +603,8 @@ ankideck: DeckA
             return True, None
         if action == "storeMediaFile":
             return False, "simulated media failure"
+        if action == "getMediaFilesNames":
+            return True, []
         if action == "addNote":
             return True, 9999
         raise AssertionError(f"unexpected action: {action}")

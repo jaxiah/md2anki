@@ -480,6 +480,38 @@ def test_math_delimiters_inside_fenced_code_remain_untouched(tmp_path: Path):
     assert "$$x^2 + 1$$" in rendered.front_html
 
 
+def test_verilog_inline_code_does_not_pair_dollar_signs(tmp_path: Path):
+    note = FakeParsedNote(
+        source_file="x.md",
+        front_md="When does simulation end?",
+        back_md="`$finish` stops the **whole simulation**. When the main test calls `$finish`, the watchdog stops too.",
+    )
+
+    rendered = _new_renderer(tmp_path).render(note)
+
+    assert rendered.back_html.count("<code>$finish</code>") == 2
+    assert "<strong>whole simulation</strong>" in rendered.back_html
+    assert r"\(" not in rendered.back_html
+
+
+def test_code_spans_and_code_blocks_keep_math_literal(tmp_path: Path):
+    note = FakeParsedNote(
+        source_file="x.md",
+        front_md="Inline $a^2$, `$x$`, `` `define $$X$$ ``, and $b^2$.\n\n~~~text\n$$code$$\n~~~\n\n    $also_code$",
+        back_md="ok",
+    )
+
+    rendered = _new_renderer(tmp_path).render(note)
+
+    assert r"\(a^2\)" in rendered.front_html
+    assert r"\(b^2\)" in rendered.front_html
+    assert "<code>$x$</code>" in rendered.front_html
+    assert "<code>`define $$X$$</code>" in rendered.front_html
+    assert '<pre><code class="language-text">$$code$$\n</code></pre>' in rendered.front_html
+    assert "<pre><code>$also_code$\n</code></pre>" in rendered.front_html
+    assert r"\[X\]" not in rendered.front_html
+
+
 def test_multiline_display_math_preserves_backslashes(tmp_path: Path):
     renderer = _new_renderer(tmp_path)
     note = FakeParsedNote(

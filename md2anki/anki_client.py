@@ -1,14 +1,20 @@
+import base64
+import binascii
 import glob
 import hashlib
 import html
 import json
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import requests
+
+from .html_renderer import html_images
 
 
 BUILTIN_MODEL_FIELDS: dict[str, tuple[str, ...]] = {
@@ -38,6 +44,7 @@ class PrewarmResult:
     uploaded: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
+    blocked: bool = False
 
 
 class AnkiClient:
@@ -72,6 +79,9 @@ class AnkiClient:
         # Anki may normalize a requested media filename. Keep the returned names
         # only for the current run; persistent upload decisions remain fingerprint-based.
         self._media_names_this_run: dict[tuple[str, str], str] = {}
+        self._previous_media_uploads: dict[str, str | None] = {}
+        self._repaired_media: set[str] = set()
+        self._failed_media: set[str] = set()
 
     def is_dry_run(self) -> bool:
         return not self.apply_changes
@@ -338,11 +348,22 @@ class AnkiClient:
         message = str(error).lower()
         return "timed out" in message or "timeout" in message
 
-    def _verify_media_uploaded(self, filename: str) -> bool:
+    def _media_directory(self) -> tuple[set[str], str | None]:
+        ok, result = self.invoke("getMediaFilesNames", pattern="*")
+        if not ok or not isinstance(result, list) or not all(isinstance(name, str) and name for name in result):
+            return set(), f"getMediaFilesNames failed while checking Anki media: {result}"
+        return set(result), None
+
+    def _verify_media_uploaded(self, filename: str, expected: bytes) -> str | None:
         ok, result = self.invoke("retrieveMediaFile", filename=filename)
-        if not ok:
-            return False
-        return bool(result)
+        if not ok or not isinstance(result, str) or not result:
+            return f"cannot read back media {filename!r}"
+        try:
+            if base64.b64decode(result, validate=True) == expected:
+                return None
+        except (ValueError, binascii.Error):
+            return f"invalid base64 while reading back media {filename!r}"
+        return f"uploaded bytes do not match source for {filename!r}"
 
     def _canonical_media_filename(self, filename: str) -> tuple[str | None, str | None]:
         # Some Anki versions return the requested case when reusing a file on
@@ -372,55 +393,51 @@ class AnkiClient:
             return matches[0], None
         return None, f"media filename {filename!r} has {len(matches)} matching directory entries"
 
-    def _store_media(self, media: Any) -> tuple[bool, str | None, str, str | None]:
-        filename = getattr(media, "filename", None)
+    def _store_media(self, media: Any, *, repair_name: str | None = None) -> tuple[bool, str | None, str, str | None]:
+        filename = repair_name or getattr(media, "filename", None)
         if not filename:
             return False, "missing media filename", "failed", None
 
-        path_error: Any = None
         abs_path = getattr(media, "abs_path", None)
-        if abs_path:
-            ok, result = self.invoke("storeMediaFile", filename=filename, path=abs_path)
-            if ok:
-                stored_filename, err = (
-                    self._canonical_media_filename(result)
-                    if isinstance(result, str) and result
-                    else (filename, None)
-                )
-                if err:
-                    return False, err, "failed", None
-                return True, None, "uploaded(path)", stored_filename
-            path_error = result
-            if self._looks_like_timeout(result) and self._verify_media_uploaded(filename):
-                stored_filename, err = self._canonical_media_filename(filename)
-                if err:
-                    return False, err, "failed", None
-                return True, None, "uploaded(verified)", stored_filename
-
         data_payload = getattr(media, "base64_data", None)
-        if data_payload:
-            ok, result = self.invoke("storeMediaFile", filename=filename, data=data_payload)
-            if ok:
-                stored_filename, err = (
-                    self._canonical_media_filename(result)
-                    if isinstance(result, str) and result
-                    else (filename, None)
-                )
-                if err:
-                    return False, err, "failed", None
-                return True, None, "uploaded(data)", stored_filename
-            if self._looks_like_timeout(result) and self._verify_media_uploaded(filename):
-                stored_filename, err = self._canonical_media_filename(filename)
-                if err:
-                    return False, err, "failed", None
-                return True, None, "uploaded(verified)", stored_filename
-            if path_error is not None:
-                return False, f"path={path_error}; data={result}", "failed", None
-            return False, str(result), "failed", None
+        try:
+            expected = (
+                base64.b64decode(data_payload, validate=True) if data_payload
+                else Path(abs_path).read_bytes() if abs_path else b""
+            )
+        except (ValueError, binascii.Error, OSError) as exc:
+            return False, f"cannot read source media: {exc}", "failed", None
+        if not expected:
+            return False, "missing or empty source media", "failed", None
 
-        if path_error is not None:
-            return False, str(path_error), "failed", None
-        return False, "missing media path and base64 payload", "failed", None
+        uploads = []
+        if abs_path:
+            uploads.append(("path", abs_path))
+        if data_payload:
+            uploads.append(("data", data_payload))
+        errors = []
+        for method, payload in uploads:
+            params = {method: payload}
+            if repair_name is not None:
+                params["deleteExisting"] = False
+            ok, result = self.invoke("storeMediaFile", filename=filename, **params)
+            if not ok and not self._looks_like_timeout(result):
+                errors.append(f"{method}={result}")
+                continue
+            if ok and (not isinstance(result, str) or not result):
+                return False, f"storeMediaFile returned no filename for {filename!r}", "failed", None
+            stored, error = self._canonical_media_filename(result if ok else filename)
+            if stored is not None:
+                if repair_name is not None and stored != repair_name:
+                    error = f"repair requires exact filename {repair_name!r}, but Anki stored {stored!r}"
+                else:
+                    error = self._verify_media_uploaded(stored, expected)
+                if error is None:
+                    return True, None, f"uploaded({method if ok else 'verified'})", stored
+            if ok:
+                return False, error, "failed", None
+            errors.append(f"{method}={result}; {error}")
+        return False, "; ".join(errors) or "missing media path and base64 payload", "failed", None
 
     @staticmethod
     def _replace_media_src(rendered: Any, requested: str, stored: str) -> None:
@@ -436,10 +453,32 @@ class AnkiClient:
             value = value.replace(f"src='{requested_html}'", f"src='{stored_html}'")
             setattr(rendered, attr, value)
 
-    def _remember_media_name(self, media: Any, stored_filename: str) -> None:
-        requested = getattr(media, "filename", "")
-        fingerprint = self._compute_media_fingerprint(media)
+    def _remember_media_name(self, requested: str, fingerprint: str, stored_filename: str) -> None:
         self._media_names_this_run[(requested, fingerprint)] = stored_filename
+        if fingerprint:
+            self._previous_media_uploads.setdefault(requested, self._uploaded_media.get(requested))
+            self._uploaded_media[requested] = fingerprint
+
+    def verify_written_media(self) -> tuple[int, list[str]]:
+        if self.is_dry_run() or not self._media_names_this_run:
+            return 0, []
+        names, error = self._media_directory()
+        failed = {name for name in self._media_names_this_run.values() if name not in names}
+        if failed:
+            for (requested, _), name in self._media_names_this_run.items():
+                if name not in failed or requested not in self._previous_media_uploads:
+                    continue
+                previous = self._previous_media_uploads[requested]
+                if previous is None:
+                    self._uploaded_media.pop(requested, None)
+                else:
+                    self._uploaded_media[requested] = previous
+            self.save_state()
+        errors = [
+            f"media {name!r} not verified at end of sync: {error or 'file missing from Anki media directory'}"
+            for name in sorted(failed)
+        ]
+        return len(self._repaired_media - failed), errors
 
     def apply_media_names_from_current_run(self, rendered: Any) -> None:
         for media in getattr(rendered, "media_files", []):
@@ -461,10 +500,8 @@ class AnkiClient:
                 media_ok, media_err, _, stored = self._store_media(media)
                 if not media_ok or stored is None:
                     return False, f"storeMediaFile failed for {requested}: {media_err}", state_changed
-                self._media_names_this_run[key] = stored
-                if fingerprint:
-                    self._uploaded_media[requested] = fingerprint
-                    state_changed = True
+                self._remember_media_name(requested, fingerprint, stored)
+                state_changed = state_changed or bool(fingerprint)
             self._replace_media_src(rendered, requested, stored)
         return True, None, state_changed
 
@@ -480,25 +517,107 @@ class AnkiClient:
                 unique_media.append(media)
         return unique_media
 
+    def _plan_media_repairs(self, rendered_notes, missing: set[str]) -> tuple[dict[str, str], list[str]]:
+        if not missing:
+            return {}, []
+        affected: dict[int, tuple[Any, set[str]]] = {}
+        for rendered in rendered_notes:
+            note_id = getattr(rendered.parsed, "anki_note_id", None)
+            if note_id:
+                keys = {media.filename.casefold() for media in rendered.media_files} & missing
+                if keys:
+                    affected[int(note_id)] = (rendered, keys)
+
+        names: dict[str, set[str]] = defaultdict(set)
+        owners: dict[str, set[int]] = defaultdict(set)
+        errors = []
+        note_ids = list(affected)
+        for start in range(0, len(note_ids), 100):
+            batch = note_ids[start : start + 100]
+            ok, response = self.invoke("notesInfo", notes=batch)
+            if not ok or not isinstance(response, list) or len(response) != len(batch):
+                files = sorted({key for nid in batch for key in affected[nid][1]})
+                return {}, [f"notesInfo failed while planning media repair for {files}, notes {batch}"]
+            for nid, info in zip(batch, response):
+                rendered, keys = affected[nid]
+                fields = info.get("fields") if isinstance(info, dict) and info.get("noteId") == nid else None
+                if not isinstance(fields, dict) or not fields or any(
+                    not isinstance(field, dict) or not isinstance(field.get("value"), str)
+                    for field in fields.values()
+                ):
+                    errors.append(f"cannot verify media references for ^anki-{nid}: {sorted(keys)}")
+                    continue
+                found = set()
+                for field in fields.values():
+                    for src in html_images(field["value"]):
+                        name = src if src.casefold() in keys else unquote(src)
+                        key = name.casefold()
+                        if key in keys:
+                            names[key].add(name)
+                            owners[key].add(nid)
+                            found.add(key)
+                # Changed notes will get fresh HTML; unchanged notes need their saved reference.
+                if self.state["items"].get(str(nid), {}).get("content_hash") == self.compute_content_hash(rendered):
+                    for key in sorted(keys - found):
+                        errors.append(f"cannot identify saved media reference for {key!r} on ^anki-{nid}")
+
+        repairs = {}
+        for key, candidates in names.items():
+            if len(candidates) == 1:
+                repairs[key] = next(iter(candidates))
+            else:
+                errors.append(f"conflicting media references for {key!r} on notes {sorted(owners[key])}: {sorted(candidates)}")
+        return repairs, errors
+
     def prewarm_media(self, rendered_notes, progress_callback=None) -> PrewarmResult:
         result = PrewarmResult()
         if self.is_dry_run():
             return result
 
         unique_media = self._collect_unique_media(rendered_notes)
-        total = len(unique_media)
+        if not unique_media:
+            return result
+        names, error = self._media_directory()
+        if error:
+            return PrewarmResult(failed=1, errors=[error], blocked=True)
+        directory: dict[str, set[str]] = defaultdict(set)
+        for name in names:
+            directory[name.casefold()].add(name)
 
-        for index, media in enumerate(unique_media, start=1):
-            fingerprint = self._compute_media_fingerprint(media)
-            if fingerprint and self._uploaded_media.get(media.filename) == fingerprint:
+        candidates = [(media, self._compute_media_fingerprint(media)) for media in unique_media]
+        missing = set()
+        sources = {}
+        for media, fingerprint in candidates:
+            key = media.filename.casefold()
+            if len(directory[key]) > 1:
+                result.errors.append(f"ambiguous Anki media filename {media.filename!r}: {sorted(directory[key])}")
+            if key in sources and sources[key] != media.base64_data:
+                result.errors.append(f"conflicting source media contents for {media.filename!r}")
+            sources[key] = media.base64_data
+            if not directory[key] and fingerprint and self._uploaded_media.get(media.filename) == fingerprint:
+                missing.add(key)
+        repair_names, repair_errors = self._plan_media_repairs(rendered_notes, missing)
+        result.errors.extend(repair_errors)
+        if result.errors:
+            result.failed = len(result.errors)
+            result.blocked = True
+            return result
+
+        total = len(candidates)
+        for index, (media, fingerprint) in enumerate(candidates, start=1):
+            key = media.filename.casefold()
+            cached = bool(fingerprint and self._uploaded_media.get(media.filename) == fingerprint)
+            if cached and directory[key]:
                 if progress_callback:
                     progress_callback("media", index, total, media.filename, "cached")
                 continue
 
             result.attempted += 1
-            media_ok, media_err, media_status, stored_filename = self._store_media(media)
-            if not media_ok:
+            repair_name = repair_names.get(key)
+            media_ok, media_err, media_status, stored_filename = self._store_media(media, repair_name=repair_name)
+            if not media_ok or stored_filename is None:
                 result.failed += 1
+                self._failed_media.add(key)
                 result.errors.append(f"storeMediaFile failed for {media.filename}: {media_err}")
                 if progress_callback:
                     progress_callback("media", index, total, media.filename, media_status)
@@ -506,15 +625,16 @@ class AnkiClient:
                     break
                 continue
 
-            if stored_filename is not None:
-                self._remember_media_name(media, stored_filename)
-                if stored_filename != media.filename:
-                    for rendered in rendered_notes:
-                        if any(item.filename == media.filename for item in getattr(rendered, "media_files", [])):
-                            self._replace_media_src(rendered, media.filename, stored_filename)
-                            setattr(rendered, "_media_filename_changed", True)
-            if fingerprint:
-                self._uploaded_media[media.filename] = fingerprint
+            self._remember_media_name(media.filename, fingerprint, stored_filename)
+            directory[stored_filename.casefold()].add(stored_filename)
+            if cached:
+                self._repaired_media.add(stored_filename)
+                media_status = "repaired"
+            if repair_name is None and stored_filename != media.filename:
+                for rendered in rendered_notes:
+                    if any(item.filename == media.filename for item in getattr(rendered, "media_files", [])):
+                        self._replace_media_src(rendered, media.filename, stored_filename)
+                        setattr(rendered, "_media_filename_changed", True)
             result.uploaded += 1
             if progress_callback:
                 progress_callback("media", index, total, media.filename, media_status)
@@ -533,6 +653,11 @@ class AnkiClient:
         for index, rendered in enumerate(rendered_notes, start=1):
             parsed = rendered.parsed
             note_id = getattr(parsed, "anki_note_id", None)
+
+            if any(media.filename.casefold() in self._failed_media for media in rendered.media_files):
+                if progress_callback:
+                    progress_callback("sync", index, total_notes, getattr(parsed, "h4_heading_pure", None), "media_failed")
+                continue
 
             if getattr(parsed, "no_anki", False) and not getattr(parsed, "delete_requested", False):
                 # noanki 只跳过，不触发 add/update/delete。

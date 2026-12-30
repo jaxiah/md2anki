@@ -20,6 +20,7 @@ class PipelineReport:
     errors: list[str] = field(default_factory=list)
     markdown_writebacks: list[str] = field(default_factory=list)
     dry_run_actions: list[dict[str, Any]] = field(default_factory=list)
+    media_repaired: int = 0
 
 
 def run_pipeline(
@@ -139,7 +140,10 @@ def run_pipeline(
         prewarm_result = anki_client.prewarm_media(rendered_payloads, progress_callback=_emit_progress)
         report.failed += prewarm_result.failed
         report.errors.extend(prewarm_result.errors)
-        if prewarm_result.failed > 0 and fail_fast:
+        if prewarm_result.blocked or (prewarm_result.failed > 0 and fail_fast):
+            report.media_repaired, verification_errors = anki_client.verify_written_media()
+            report.failed += len(verification_errors)
+            report.errors.extend(verification_errors)
             return report
 
     sync_result = anki_client.sync(
@@ -272,5 +276,10 @@ def run_pipeline(
 
             if finalized_state_changed:
                 anki_client.save_state()
+
+    if apply_anki_changes:
+        report.media_repaired, verification_errors = anki_client.verify_written_media()
+        report.failed += len(verification_errors)
+        report.errors.extend(verification_errors)
 
     return report

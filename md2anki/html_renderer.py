@@ -9,16 +9,32 @@ import subprocess
 import tempfile
 import urllib.parse
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
+from mdit_py_plugins.dollarmath import dollarmath_plugin
 
 RE_WIKI_LINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
 RE_WIKI_IMAGE = re.compile(r"!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
-RE_FENCED_CODE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
-RE_DISPLAY_MATH = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
-RE_INLINE_MATH = re.compile(r"(?<!\\)\$(?!\$)([^$\n]+?)(?<!\\)\$(?!\$)")
+
+
+class _Images(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.sources: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "img" and (source := dict(attrs).get("src")):
+            self.sources.append(source)
+
+
+def html_images(text: str) -> list[str]:
+    parser = _Images()
+    parser.feed(text)
+    return list(dict.fromkeys(parser.sources))
 
 
 class HtmlRenderError(RuntimeError):
@@ -243,6 +259,9 @@ class HtmlRenderer:
         self._mermaid_cache: dict[str, MediaItem] = {}
         self._image_indexes: dict[Path, dict[str, list[Path]]] = {}
         self.md = MarkdownIt("gfm-like", {"html": True, "breaks": True, "linkify": False})
+        self.md.use(dollarmath_plugin, allow_labels=False, double_inline=True)
+        for token_type in ("math_inline", "math_inline_double", "math_block"):
+            self.md.renderer.rules[token_type] = self._render_math
 
     def render(self, note) -> RenderedNote:
         # front/back 分别渲染，最后统一拼接跳转 footer（指向笔记自身）。
@@ -319,10 +338,7 @@ class HtmlRenderer:
             return f'<a href="{url}">{html.escape(alias)}</a>'
 
         text_with_links = RE_WIKI_LINK.sub(replace_link, text_with_images)
-        text_with_display_tokens, display_math_map = self._protect_display_math_blocks(text_with_links)
-        text_normalized_math = self._normalize_math_delimiters(text_with_display_tokens)
-        html_content = self.md.render(text_normalized_math)
-        html_content = self._restore_display_math_blocks(html_content, display_math_map)
+        html_content = self.md.render(text_with_links)
         html_content = self._restore_mermaid_blocks(html_content, mermaid_html)
         return html_content, media_payloads, warnings
 
@@ -378,82 +394,15 @@ class HtmlRenderer:
             html_content = html_content.replace(f"<p>{placeholder}</p>", replacement)
         return html_content
 
-    def _protect_display_math_blocks(self, text: str) -> tuple[str, dict[str, str]]:
-        # 对显示公式做 token 保护，避免 markdown-it 改写 LaTeX 反斜杠。
-        display_math_map: dict[str, str] = {}
-        segments: list[str] = []
-        last = 0
-        token_index = 0
-
-        for fenced_match in RE_FENCED_CODE_BLOCK.finditer(text):
-            normal_part = text[last : fenced_match.start()]
-            replaced, token_index = self._replace_display_math_tokens(normal_part, display_math_map, token_index)
-            segments.append(replaced)
-            segments.append(fenced_match.group(0))
-            last = fenced_match.end()
-
-        tail_replaced, _ = self._replace_display_math_tokens(text[last:], display_math_map, token_index)
-        segments.append(tail_replaced)
-        return "".join(segments), display_math_map
-
     @staticmethod
-    def _replace_display_math_tokens(
-        text: str,
-        display_math_map: dict[str, str],
-        token_index: int,
-    ) -> tuple[str, int]:
-        def repl_display(match: re.Match) -> str:
-            nonlocal token_index
-            token = f"MD2ANKI_DISPLAY_MATH_{token_index}"
-            token_index += 1
-            raw_math = match.group(1)
-            display_math_map[token] = f"\\[{raw_math}\\]"
-            return f"\n{token}\n"
-
-        def repl_inline(match: re.Match) -> str:
-            nonlocal token_index
-            token = f"MD2ANKI_INLINE_MATH_{token_index}"
-            token_index += 1
-            raw_math = match.group(1)
-            display_math_map[token] = f"\\({raw_math}\\)"
-            return token
-
-        replaced = RE_DISPLAY_MATH.sub(repl_display, text)
-        replaced = RE_INLINE_MATH.sub(repl_inline, replaced)
-        return replaced, token_index
-
-    @staticmethod
-    def _restore_display_math_blocks(html_content: str, display_math_map: dict[str, str]) -> str:
-        # Sort longest token first to prevent short tokens from being treated as
-        # prefixes of longer ones (e.g. MATH_1 corrupting MATH_10, MATH_11, ...).
-        for token, display_math in sorted(display_math_map.items(), key=lambda kv: -len(kv[0])):
-            escaped = html.escape(display_math)
-            html_content = html_content.replace(f"<p>{token}</p>\n", f"<p>{escaped}</p>\n")
-            html_content = html_content.replace(f"<p>{token}</p>", f"<p>{escaped}</p>")
-            html_content = html_content.replace(token, escaped)
-        return html_content
-
-    def _normalize_math_delimiters(self, text: str) -> str:
-        # 仅在非 fenced code 区域执行数学分隔符替换。
-        segments: list[str] = []
-        last = 0
-
-        for match in RE_FENCED_CODE_BLOCK.finditer(text):
-            normal_part = text[last : match.start()]
-            segments.append(self._normalize_math_in_plain_text(normal_part))
-            segments.append(match.group(0))
-            last = match.end()
-
-        segments.append(self._normalize_math_in_plain_text(text[last:]))
-        return "".join(segments)
-
-    @staticmethod
-    def _normalize_math_in_plain_text(text: str) -> str:
-        # Display and inline math are both tokenized before this step;
-        # these substitutions are kept only as a safety fallback for any
-        # $...$ that somehow escaped tokenization (e.g. edge cases).
-        text = RE_DISPLAY_MATH.sub(lambda m: f"\\\\[{m.group(1)}\\\\]", text)
-        return text
+    def _render_math(tokens: list[Token], index: int, *_args: Any) -> str:
+        token = tokens[index]
+        content = html.escape(token.content)
+        if token.type == "math_inline":
+            return f"\\({content}\\)"
+        if token.type == "math_block":
+            return f"\\[{content}\\]\n"
+        return f"\\[{content}\\]"
 
     def _resolve_image_path(self, img_ref: str, source_file: str | None = None) -> tuple[Path | None, list[str]]:
         reference = Path(img_ref.replace("\\", "/"))

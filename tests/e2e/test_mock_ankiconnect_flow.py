@@ -8,7 +8,7 @@ import requests
 
 from md2anki import MermaidCliRenderer, run_pipeline
 
-from mock_ankiconnect_server import MockAnkiConnectServer
+from mock_ankiconnect_server import MockAnkiConnectServer, _Handler
 
 
 def _write_vault(vault_root: Path) -> None:
@@ -543,8 +543,103 @@ def test_media_case_regression_and_cache_reset_repair(
         unchanged = _run_apply(vault_root, server)
         assert unchanged.failed == 0 and unchanged.updated == 0 and unchanged.skipped == 1
         assert server.state.action_count("storeMediaFile") == 0
-        assert server.state.action_count("getMediaFilesNames") == 0
+        assert server.state.action_count("getMediaFilesNames") == 1
+        assert server.state.action_count("retrieveMediaFile") == 0
         assert server.state.action_count("updateNoteFields") == 0
+
+
+@pytest.mark.parametrize("conflicting_reference", [False, True])
+def test_missing_cached_media_uses_saved_reference(
+    tmp_path: Path, conflicting_reference: bool
+):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    requested = "Pasted image 20250405002452.png"
+    actual = requested.lower()
+    (assets / requested).write_bytes(b"image-data")
+    source = tmp_path / "notes.md"
+    source.write_text(
+        f"---\nankideck: Repair\n---\n\n"
+        f"#### Question one\n\n![[{requested}]]\n\n"
+        f"#### Question two\n\nRecall {{{{c1::this}}}}.\n\n---\n\n![[{requested}]]\n",
+        encoding="utf-8",
+    )
+    with MockAnkiConnectServer() as server:
+        first = _run_apply(tmp_path, server)
+        assert first.failed == 0 and first.added == 2
+        state_file = tmp_path / "sync_state.json"
+        saved_state = state_file.read_bytes()
+        markdown = source.read_bytes()
+        content = server.state.media.pop(actual)
+        if conflicting_reference:
+            note = next(iter(server.state.notes.values()))
+            note["fields"]["Back"] = note["fields"]["Back"].replace(actual, requested)
+        server.state.clear_requests()
+
+        report = _run_apply(tmp_path, server)
+
+        assert report.updated == report.added == 0
+        assert server.state.action_count("updateNoteFields") == 0
+        assert server.state.action_count("notesInfo") == 1
+        assert source.read_bytes() == markdown
+        assert state_file.read_bytes() == saved_state
+        if conflicting_reference:
+            assert report.failed == 1 and report.media_repaired == 0
+            assert "conflicting media references" in report.errors[0]
+            assert server.state.action_count("storeMediaFile") == 0
+        else:
+            assert report.failed == 0 and report.skipped == 2 and report.media_repaired == 1
+            upload, = server.state.requests_for("storeMediaFile")
+            assert upload["params"]["filename"] == actual
+            assert upload["params"]["deleteExisting"] is False
+            assert server.state.media[actual] == content
+            assert server.state.action_count("retrieveMediaFile") == 1
+            server.state.clear_requests()
+            rerun = _run_apply(tmp_path, server)
+            assert rerun.failed == rerun.media_repaired == 0
+            assert server.state.action_count("storeMediaFile") == 0
+            assert server.state.action_count("retrieveMediaFile") == 0
+            assert server.state.action_count("notesInfo") == 0
+
+
+@pytest.mark.parametrize(
+    ("failure", "message", "added"),
+    [
+        ("directory", "getMediaFilesNames failed", 0),
+        ("readback", "uploaded bytes do not match source", 0),
+        ("final", "file missing from Anki media directory", 1),
+    ],
+)
+def test_unverified_media_fails_the_pipeline(tmp_path: Path, monkeypatch, failure, message, added):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "img.png").write_bytes(b"image-data")
+    (tmp_path / "notes.md").write_text(
+        "---\nankideck: Test\n---\n\n#### Question\n\n![[img.png]]\n", encoding="utf-8"
+    )
+    handle = _Handler._handle_action
+
+    def simulate_failure(self, action, params):
+        if action == "getMediaFilesNames" and params["pattern"] == "*":
+            if failure == "directory":
+                raise ValueError("directory unavailable")
+            if failure == "final" and self.server.state.action_count("addNote"):
+                self.server.state.media.pop("img.png")
+        if action == "retrieveMediaFile" and failure == "readback":
+            return base64.b64encode(b"wrong data").decode("ascii")
+        return handle(self, action, params)
+
+    monkeypatch.setattr(_Handler, "_handle_action", simulate_failure)
+    with MockAnkiConnectServer() as server:
+        report = _run_apply(tmp_path, server)
+        assert report.failed == 1 and report.added == added
+        assert message in report.errors[0]
+        assert report.media_repaired == 0
+        assert server.state.action_count("storeMediaFile") == (0 if failure == "directory" else 1)
+        state_file = tmp_path / "sync_state.json"
+        if state_file.exists():
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            assert "img.png" not in state["uploaded_media"]
 
 
 def test_blank_lines_robustness(tmp_path: Path):

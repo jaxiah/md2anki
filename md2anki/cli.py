@@ -109,10 +109,11 @@ def main(argv: list[str] | None = None) -> int:
         progress.finish()
 
     mode = "apply" if args.apply_anki_changes else "dry-run"
+    media_summary = f" media_repaired={report.media_repaired}" if report.media_repaired else ""
     print(
         "[md2anki] "
         f"mode={mode} added={report.added} updated={report.updated} deleted={report.deleted} "
-        f"skipped={report.skipped} failed={report.failed} writebacks={len(report.markdown_writebacks)}"
+        f"skipped={report.skipped} failed={report.failed} writebacks={len(report.markdown_writebacks)}{media_summary}"
     )
 
     if report.errors:
